@@ -399,9 +399,50 @@ def save_profit_reports(reports: dict[str, pd.DataFrame]) -> dict[str, Path]:
 
 # ---------------- KPI snapshot / welcome page ----------------
 
+def compute_current_month_sales_db() -> dict | None:
+    """Ongoing current-month sales from OrderFlow DB (read-only). Not part of closed ledger."""
+    if not config.orderflow_db_configured():
+        return None
+    try:
+        from .db import read_sql
+    except Exception:
+        return None
+    try:
+        df = read_sql(
+            """
+            SELECT
+                date_trunc('month', current_date)::date AS month_start,
+                COALESCE(SUM(total) FILTER (WHERE status <> 'cancelado'), 0) AS sales,
+                COUNT(*) FILTER (WHERE status <> 'cancelado') AS orders,
+                MAX(created_at)::date AS data_through
+            FROM orders
+            WHERE created_at >= date_trunc('month', current_date)
+              AND status <> 'cancelado'
+            """
+        )
+    except Exception:
+        return None
+    if df.empty:
+        return None
+    row = df.iloc[0]
+    month_start = pd.to_datetime(row["month_start"], errors="coerce")
+    data_through = pd.to_datetime(row["data_through"], errors="coerce")
+    return {
+        "month_start": month_start.date().isoformat() if pd.notna(month_start) else None,
+        "month_label": month_start.strftime("%Y-%m") if pd.notna(month_start) else None,
+        "sales": float(row["sales"] or 0),
+        "orders": int(row["orders"] or 0),
+        "data_through": data_through.date().isoformat() if pd.notna(data_through) else None,
+        "source": "OrderFlow DB (solo lectura, no canceladas)",
+        "note": "Venta en curso (sin cierre contable); no reemplaza KPIs de Fac_ExpenseRevenueXmonth.xlsx.",
+    }
+
+
 def compute_kpis() -> dict:
     """KPIs principales: ventas totales del negocio (no cafe)."""
-    return compute_total_kpis(current_year=2026, history_years=5)
+    out = compute_total_kpis(current_year=2026, history_years=5)
+    out["ongoing_month_sales"] = compute_current_month_sales_db()
+    return out
 
 
 def save_kpi_snapshot(snapshot: dict) -> Path:
@@ -475,6 +516,19 @@ def render_welcome_html(snapshot: dict) -> Path:
         a_rows += f"<tr><td>{row['year']}</td><td>{esc(_fmt_money(row.get('sales')))}</td><td>{esc(_fmt_money(row.get('gross_profit')))}</td><td>{esc(_fmt_pct(row.get('net_margin_pct')))}</td><td>{esc(_fmt_pct(row.get('operating_margin_pct')))}</td><td>{esc(_fmt_money(row.get('net_profit')))}</td><td>{row.get('months',0)}</td></tr>"
 
     notes = "".join(f"<li>{esc(n)}</li>" for n in snapshot.get("notes", []))
+    ongoing = snapshot.get("ongoing_month_sales") or {}
+    ongoing_card = ""
+    if ongoing.get("month_label"):
+        ongoing_card = (
+            '<h2>Ventas en curso (OrderFlow DB)</h2><div class="grid">'
+            + card(
+                f"Ventas {ongoing.get('month_label')} (en curso)",
+                _fmt_money(ongoing.get("sales")),
+                f"Pedidos no cancelados: {ongoing.get('orders', 0)} | hasta {ongoing.get('data_through', 'n/d')}",
+                "muted",
+            )
+            + '</div><div class="muted">Dato operativo sin cierre contable. No reemplaza los KPIs financieros del archivo Fac_ExpenseRevenueXmonth.xlsx.</div>'
+        )
 
     html = f"""<!doctype html>
 <html lang="es">
@@ -509,6 +563,8 @@ def render_welcome_html(snapshot: dict) -> Path:
   <h2>Año actual ({year}) - acumulado</h2>
   <div class="grid">{current_cards}</div>
   <div class="muted">Variacion anual comparada contra {vs_year} (solo anual, no trimestral).</div>
+
+  {ongoing_card}
 
   <h2>Trimestres {year} (solo año actual)</h2>
   <table>

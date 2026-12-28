@@ -173,7 +173,12 @@ def _clean_orderflow_lines(df: pd.DataFrame, source_system: str) -> pd.DataFrame
 
     weight_kg = pd.to_numeric(df["WeightKg"], errors="coerce")
     size_fallback = pd.to_numeric(df["size"].apply(get_size_in_kg), errors="coerce")
-    df["size_numeric_kg"] = weight_kg.where(weight_kg.notna() & (weight_kg > 0), size_fallback)
+    kg_from_attr = weight_kg.where(weight_kg.notna() & (weight_kg > 0), size_fallback)
+    # Bulk coffee sold by kg in food-grade box (e.g. "Caja ... x kg"): Quantity = kg.
+    box_kg = kg_from_attr.isna() & df["size"].astype("string").str.contains(
+        r"\bx\s*kg\b|grado alimentario", case=False, na=False, regex=True
+    )
+    df["size_numeric_kg"] = kg_from_attr.where(~box_kg, 1.0)
     df["kg_sold"] = df["Quantity"] * df["size_numeric_kg"]
     df = df[(df["kg_sold"].notna()) & (df["kg_sold"] != 0)].copy()
 
