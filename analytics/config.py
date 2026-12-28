@@ -9,11 +9,35 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-try:
-    from dotenv import load_dotenv
-except Exception:  # optional dependency
-    def load_dotenv(*args, **kwargs):
+def _stdlib_load_dotenv(dotenv_path: Path | None = None) -> bool:
+    """Minimal .env loader for when python-dotenv is not installed.
+
+    Never overrides variables already present in os.environ.
+    """
+    path = Path(dotenv_path) if dotenv_path is not None else Path(".env")
+    if not path.exists():
         return False
+    for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if key:
+            os.environ.setdefault(key, value)
+    return True
+
+
+try:
+    from dotenv import load_dotenv as _real_load_dotenv
+except Exception:  # python-dotenv is optional (missing in DScienceEnv)
+    load_dotenv = _stdlib_load_dotenv
+else:
+    def load_dotenv(dotenv_path: Path | None = None) -> bool:
+        return bool(_real_load_dotenv(dotenv_path=dotenv_path))
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -66,9 +90,10 @@ EXPENSE_REVENUE_XLSX = Path(
 # Read-only OrderFlow/PostgreSQL connection (used for 030/041 replacement; optional at bootstrap).
 ORDERFLOW_DB_HOST = os.getenv("ORDERFLOW_DB_HOST", "localhost")
 ORDERFLOW_DB_PORT = int(os.getenv("ORDERFLOW_DB_PORT", "5432"))
-ORDERFLOW_DB_NAME = os.getenv("ORDERFLOW_DB_NAME", "orderflow")
+ORDERFLOW_DB_NAME = os.getenv("ORDERFLOW_DB_NAME", "orders_app_analytics")
 ORDERFLOW_DB_USER = os.getenv("ORDERFLOW_DB_USER", "")
 ORDERFLOW_DB_PASSWORD = os.getenv("ORDERFLOW_DB_PASSWORD", "")
+ORDERFLOW_ALLOW_REMOTE_DB = os.getenv("ORDERFLOW_ALLOW_REMOTE_DB", "0").strip().lower() in ("1", "true", "si", "yes")
 
 # Canonical line key for POS dedupe (owner-confirmed).
 POS_KEY_COLUMNS = ["#rec", "Fecha", "Hora", "Producto", "Variante", "Q", "pre", "des"]
@@ -83,4 +108,4 @@ def ensure_dirs() -> None:
 
 
 def orderflow_db_configured() -> bool:
-    return bool(ORDERFLOW_DB_USER and ORDERFLOW_DB_NAME)
+    return bool(ORDERFLOW_DB_USER and ORDERFLOW_DB_NAME and ORDERFLOW_DB_PASSWORD)

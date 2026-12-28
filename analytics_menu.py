@@ -58,25 +58,28 @@ def action_bootstrap() -> None:
 def _build_coffee_master() -> None:
     pos_master = load_pos_master()
     pedidos = None
-    # Prefer OrderFlow DB when configured; otherwise fallback to legacy Pedi2 xlsx.
+    # OrderFlow DB is the canonical pedidos source. Legacy PedidosClientes.xlsx (Pedi2)
+    # is only a fallback if the DB is unavailable, and is never unioned with it.
     if config.orderflow_db_configured():
         try:
+            from analytics.coffee_beans import ORDERFLOW_SOURCE, clean_pedidos
             from analytics.db import fetch_pedidos_orders
 
-            print("Cargando pedidos desde OrderFlow (solo lectura)...")
+            print("Cargando pedidos desde OrderFlow DB (solo lectura)...")
             raw = fetch_pedidos_orders()
-            from analytics.coffee_beans import clean_pedidos
-
-            pedidos = clean_pedidos(raw, source_system="orderflow")
+            pedidos = clean_pedidos(raw, source_system=ORDERFLOW_SOURCE)
         except Exception as exc:
-            print(f"AVISO: no se pudo leer OrderFlow ({exc}). Se usara archivo legacy de pedidos.")
+            print(f"AVISO: no se pudo leer OrderFlow DB ({exc}). Se usara archivo legacy de pedidos.")
     if pedidos is None and config.PEDIDOS_XLSX.exists():
-        print(f"Cargando pedidos legacy: {config.PEDIDOS_XLSX}")
+        print(f"AVISO: usando fallback legacy PedidosClientes.xlsx (solo pedidos Pedi2): {config.PEDIDOS_XLSX}")
         pedidos = load_pedidos_from_excel(config.PEDIDOS_XLSX)
     elif pedidos is None:
         print("AVISO: no hay pedidos disponibles (ni DB OrderFlow ni PedidosClientes.xlsx). Se usara solo POS.")
     beans = build_coffee_beans_sold(pos_master=pos_master, pedidos=pedidos, save=True)
     print(f"CoffeeBeansSold master generado: {len(beans)} filas -> {config.COFFEE_BEANS_SOLD_PARQUET}")
+    if "source_system" in beans.columns:
+        for tag, count in beans.groupby("source_system").size().items():
+            print(f"  - {tag}: {count} filas")
 
 
 def action_reports() -> None:

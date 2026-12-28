@@ -13,6 +13,8 @@ import pandas as pd
 from . import config
 
 POS_SOURCE_MANUAL = "paypal_pos_manual"
+ORDERFLOW_SOURCE = "orderflow"
+PEDI2_LEGACY_SOURCE = "pedi2_legacy"
 
 
 def extract_kg_from_variante(variante: object) -> float:
@@ -163,8 +165,29 @@ def _resolve_column(df: pd.DataFrame, candidates: list[str]) -> str | None:
     return None
 
 
+def _clean_orderflow_lines(df: pd.DataFrame, source_system: str) -> pd.DataFrame:
+    """Clean OrderFlow DB lines using catalog is_coffee flag and variant weights."""
+    df = df[df["IsCoffee"].astype(bool)].copy()
+    df["beans"] = df["Product"].astype("string").str.strip()
+    df["size"] = df["SizeAttr"].astype("string").fillna("").str.strip()
+
+    weight_kg = pd.to_numeric(df["WeightKg"], errors="coerce")
+    size_fallback = pd.to_numeric(df["size"].apply(get_size_in_kg), errors="coerce")
+    df["size_numeric_kg"] = weight_kg.where(weight_kg.notna() & (weight_kg > 0), size_fallback)
+    df["kg_sold"] = df["Quantity"] * df["size_numeric_kg"]
+    df = df[(df["kg_sold"].notna()) & (df["kg_sold"] != 0)].copy()
+
+    df["source_system"] = source_system
+    df["source_row_id"] = (
+        source_system + "|" + df["OrderId"].astype("string").fillna("")
+        + "|" + df["LineId"].astype("string").fillna("")
+    )
+    cols = ["Date", "beans", "size", "Quantity", "Amount", "size_numeric_kg", "kg_sold", "source_system", "source_row_id"]
+    return df[cols].copy()
+
+
 def clean_pedidos(df_ped: pd.DataFrame, source_system: str) -> pd.DataFrame:
-    """Clean Pedi2/OrderFlow order lines and compute kg_sold (ApaBI_041)."""
+    """Clean OrderFlow DB or legacy Pedi2 Excel order lines and compute kg_sold (ApaBI_041)."""
     df = df_ped.copy()
     rename = {
         "Nombre y Apellido": "Cliente",
@@ -203,6 +226,10 @@ def clean_pedidos(df_ped: pd.DataFrame, source_system: str) -> pd.DataFrame:
     df["Amount"] = pd.to_numeric(df["Amount"], errors="coerce")
     df["Quantity"] = pd.to_numeric(df["Quantity"], errors="coerce")
 
+    # OrderFlow DB rows carry explicit catalog metadata (no name-size parsing needed).
+    if {"LineId", "OrderId", "IsCoffee", "SizeAttr", "WeightKg"}.issubset(df.columns):
+        return _clean_orderflow_lines(df, source_system)
+
     split = df["Product"].apply(lambda x: pd.Series(split_product_beans_size(x), index=["beans", "size"]))
     df = pd.concat([df, split], axis=1)
 
@@ -236,7 +263,7 @@ def load_pedidos_from_excel(path: Path | None = None) -> pd.DataFrame:
     if not path.exists():
         raise FileNotFoundError(f"No se encontró archivo de pedidos: {path}")
     df = pd.read_excel(path)
-    return clean_pedidos(df, source_system="pedi2_legacy")
+    return clean_pedidos(df, source_system=PEDI2_LEGACY_SOURCE)
 
 
 def build_coffee_beans_sold(
@@ -244,16 +271,30 @@ def build_coffee_beans_sold(
     pedidos: pd.DataFrame | None = None,
     save: bool = True,
 ) -> pd.DataFrame:
-    """Union bar/CT POS beans + pedidos beans into CoffeeBeansSold master."""
+    """Union bar/CT POS beans + pedidos beans into CoffeeBeansSold master.
+
+    OrderFlow DB and legacy Pedi2 Excel cover the same historical orders, so they
+    must never be unioned together (different source_system tags would both survive dedupe).
+    """
     barra = build_barra_beans(pos_master)
     frames = [barra]
     if pedidos is not None and not pedidos.empty:
+        if "source_system" in pedidos.columns:
+            tags = set(pedidos["source_system"].dropna().unique())
+            if {ORDERFLOW_SOURCE, PEDI2_LEGACY_SOURCE}.issubset(tags):
+                raise ValueError(
+                    "No se pueden mezclar fuentes orderflow y pedi2_legacy en pedidos (doble conteo)."
+                )
         frames.append(pedidos)
     out = pd.concat(frames, ignore_index=True)
     out["Date"] = pd.to_datetime(out["Date"], errors="coerce")
     out = out.drop_duplicates(subset=["source_system", "source_row_id"], keep="last")
     out = out.sort_values(["Date", "source_system", "beans"], kind="mergesort", na_position="last")
     if save:
+        import os
+
         config.ensure_dirs()
-        out.to_parquet(config.COFFEE_BEANS_SOLD_PARQUET, index=False, engine="pyarrow")
+        tmp_path = config.COFFEE_BEANS_SOLD_PARQUET.with_suffix(".parquet.tmp")
+        out.to_parquet(tmp_path, index=False, engine="pyarrow")
+        os.replace(tmp_path, config.COFFEE_BEANS_SOLD_PARQUET)
     return out
