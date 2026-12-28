@@ -1,0 +1,14 @@
+# Local secrets and generated artifacts (never commit)
+.env
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Generated data / reports / caches
+data_cache/
+input/
+output/
+*.parquet
+*.xlsx
+*.html
