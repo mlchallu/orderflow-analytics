@@ -14,12 +14,13 @@ Follow `C:\Users\marce\AGENTS.md` → `Opencode_Shared\Opencode_PROJECTS_INDEX.m
 ## Implemented (pure Python, no notebooks required)
 | File | Role |
 |---|---|
-| `analytics_menu.py` | Menu: `[1]` incremental POS, `[1b]` bootstrap/full rebuild, `[2]` coffee-bean reports, `[3]` forecast placeholder, `[4]` KPIs + `output/welcome.html` |
+| `analytics_menu.py` | Menu: `[1]` incremental POS, `[1b]` bootstrap/full rebuild, `[2]` coffee-bean reports, `[2b]` per-line coffee margin 12 complete months (OrderFlow DB), `[3]` forecast placeholder, `[4]` KPIs + `output/welcome.html` |
 | `analytics/config.py` | Paths + optional `.env`; incremental POS default = `C:\Users\marce\OneDrive\Aventura\00datosOperacionAnalisis\0staging\POS_Nuevos_Registros.xlsx`; full history = `...\4analysis\00VentasRecibosItems4analysisREADY.xlsx`; OrderFlow DB vars optional |
 | `analytics/prepare.py` | ApaBI_010-style POS cleansing; SHA1 line key `#rec+Fecha+Hora+Producto+Variante+Q+pre+des` (+ `source_system`); idempotent Parquet master `data_cache/pos_clean_master.parquet` + ingest log; accepts both historical (`DetalleXrecibo`) and PayPal `Raw-Data-Report` headers/sheets |
 | `analytics/coffee_beans.py` | ApaBI_014 bar beans (`paypal_pos_manual`) + OrderFlow DB coffee lines (`orderflow`, filtered by catalog `is_coffee` + variant `weight_kg`/size attr) → atomic `data_cache/coffee_beans_sold.parquet`. Refuses to mix `orderflow` + `pedi2_legacy`. |
 | `analytics/reports.py` | **Total-sales KPIs** (see rules below — untouched) + separate coffee-bean profit reports (`Profit_ByCoffeeBeans.xlsx`, `CoffeeBeansMonthlyProfit.xlsx`) |
-| `analytics/db.py` | Read-only OrderFlow SQL against local replica: `get_engine` (URL-encoded, read-only session + statement timeout, localhost-only guard unless `ORDERFLOW_ALLOW_REMOTE_DB=1`), `read_sql` (`SET TRANSACTION READ ONLY`), `fetch_pedidos_orders` (non-cancelled `order_items` lines with PKs `OrderId`/`LineId`, `IsCoffee`, `WeightKg`, `SizeAttr`, `Precio Final = qty*unit_price`, `OrderTotal`). |
+| `analytics/db.py` | Read-only OrderFlow SQL against local replica: `get_engine` (URL-encoded, read-only session + statement timeout, localhost-only guard unless `ORDERFLOW_ALLOW_REMOTE_DB=1`), `read_sql` (`SET TRANSACTION READ ONLY`), `fetch_pedidos_orders` + `fetch_coffee_order_lines` / `fetch_caja_variant_costs` / `fetch_insumo_bag_variants` (for `[2b]`). |
+| `analytics/coffee_margin.py`, `tests/test_coffee_margin.py` | `[2b]` per-line coffee sale price, bean cost and bag/box cost over last 12 complete months from OrderFlow DB → `output/reports/CoffeeMargins_12m.xlsx`. Pure builder unit-tested (`unittest`, 9 tests). |
 | `.env.example`, `.gitignore` | Config template; excludes `.env`, `data_cache/`, `input/`, `output/`, `__pycache__` |
 
 **Verified baselines:** POS master 112,950 rows (2018-08-03 → 2026-11-30, 0 dup keys); incremental test on Nov-2026 raw report added 1,555 rows, second run +0; `CoffeeBeansSold` now **30,656 rows** (`paypal_pos_manual` 15,401 + `orderflow` 15,255, 0 dup keys); total-sales KPI data through 2026-11-01 (baseline unchanged, verified below).
@@ -56,9 +57,26 @@ Verified 2026 (11 months): Ventas $10,825,736 | Utilidad bruta $4,945,835 | Util
 - **Web page (WooCommerce) status (verified):** web-page orders are **not** currently in `coffee_beans_sold.parquet` from any Excel — old Parquet had only `paypal_pos_manual` and `pedi2_legacy`, and legacy `ApaBI_030`/`041` read only Pedi2 GDrive + Zettle bar POS. Once WooCommerce flows into OrderFlow DB, its lines will automatically enter via `fetch_pedidos_orders()` tagged `orderflow` (no channel filter on the query). An interim separate WooCommerce Excel feed would be a new explicit `source_system` if owner wants it before then.
 - **Rollback copy:** pre-change `coffee_beans_sold.parquet` backed up at `C:\Users\marce\AppData\Local\Temp\opencode\coffee_beans_sold_before_step1.parquet`.
 
+## Per-line coffee margin 12m report (menu `[2b]`) — implemented locally 2026-12-30 (uncommitted)
+- **Locked rules (owner):**
+  - Period = last 12 rolling complete months (excludes current partial month); run on 2026-12-30 → `2025-12-01` to `2026-11-30` inclusive. Computed dynamically from `date.today()` (`last_complete_months_period`).
+  - Source = OrderFlow DB `orders_app_analytics` read-only (`status <> 'cancelado'`, `is_coffee=true`). Does NOT mix bar POS (`paypal_pos_manual`) or `PedidosClientes.xlsx`.
+  - Net sale per line = `quantity * unit_price` (never `list_price`).
+  - Bag cost from DB `Insumos` → `Bolsa venta café` (id 466) variant `cost`: 250g=$18, 1kg=$30, 3kg=$34, 5kg=$48. Missing bag sizes map to immediate larger available bag: 150g→250g ($18), 500g→1kg ($30), 2kg→3kg ($34). Returnable box x kg = **$0 bag cost** (`kg_sold = quantity`).
+  - Bean cost per kg = primarily `product_variant.cost` ($/kg) of the same product's `Caja ... grado alimentario x kg` variant (`caja_db`): Jaltenango Lavado $324/kg, Varias Fincas Familia Cadena $338/kg, Maragogype $371/kg, Hidalgo Marsellesa $490/kg, Descafeinado $389/kg (not sold in this 12m window). Verified DB bag variant `cost` is total presentation cost (bean + bag: Maragogype 1kg $401 = $371+$30; Descafeinado 1kg $419 = $389+$30; Público General $364/1kg & $1,036/3kg → $334/kg). Fallback when product has no box cost (`variant_cost_menos_bolsa`): `(variant.cost - bag_unit_cost)/size_kg` median per product. Otherwise `N/D` (never `cogs_pct` 40% or `BeansBagsCosts.xlsx`).
+  - Missing-cost lines keep `CostoGrano`/`CostoTotal`/`MargenBruto`/`MargenBrutoPct` blank (NaN) so partial costs are never summed as total cost; summaries compute margins over `VentaConCosto` only.
+- **Measured results (2025-12-01 → 2026-11-30, current DB costs):**
+  - 2,403 lines / 1,430 orders / 19,352.45 kg / net sales $10,051,108 (reconciled exactly with independent SQL). All lines are migrated orders (`legacy_id` present).
+  - Complete cost known: 1,347 lines (56.05%), 18,210.3 kg (**94.10% of kg**), $8,935,349 (**88.90% of revenue**). Cost on those = $6,458,825.05 ($6,051,401.05 bean + $407,424.00 bags) → **gross margin $2,476,523.95 (27.72%)**, $135.996/kg margin.
+  - Top costed products: Varias Fincas $5,236,008 sales, margin $1,533,849 (29.29%); Jaltenango Lavado $3,560,651 sales, margin $881,136 (24.75%); Maragogype $138,690 sales, margin $61,538.95 (44.37%).
+  - N/D: 1,056 lines, 37 products, 1,142.15 kg, $1,115,759 sales (11.10% of sales). Top N/D: Puebla Lote Comunitario ($322,870; no box variant), Veracruz Pocitos ($250,195; no box variant) — together 51% of N/D sales.
+  - Workbook `output/reports/CoffeeMargins_12m.xlsx` sheets: `Resumen`, `ResumenMensual`, `ResumenProducto`, `ResumenTamano`, `DetalleLineas` (2,403 rows), `SinCostoGrano` (exact box variant ID or bag-variant action to fill `cost` in OrderFlow), `CostosBolsa`, `CostosGranoCatalogo`, `Notas`.
+  - Note: restored dump initially dropped RO grants on new tables; refreshed `GRANT SELECT` on `public` to `orderflow_analytics_ro` (local DB privilege fix only, not in repo).
+  - Total-sales KPIs verified unchanged (Ventas $10,825,736, Utilidad bruta $4,945,835, Utilidad neta $1,490,676, Margen neto 13.77%, Margen Operacion 16.13%, +1.20pp vs 2025). Existing `[2]` reports untouched.
+
 ## Next evolution (order agreed)
 1. ~~**OrderFlow DB for Analytics**~~ - **DONE** (implemented, verified locally, committed & pushed 2026-12-28 with owner OK).
-2. **Coffee-bean sales KPI group** (separate from total-sales KPIs) — NEXT. Design (plan first) + implement on `coffee_beans_sold.parquet` with `source_system` tags (`paypal_pos_manual` vs `orderflow`).
+2. **Coffee-bean sales KPI group** (separate from total-sales KPIs) — NEXT. Design (plan first) + implement on `coffee_beans_sold.parquet` with `source_system` tags (`paypal_pos_manual` vs `orderflow`). Per-line margin `[2b]` done locally (pending commit OK; optional: owner fills N/D bean costs in OrderFlow).
 3. **Deferred:** forecasting cells (menu `[3]` placeholder; nixtlats discarded), remaining 014 monthly/top-product exports, `ApaBI_052` segmentation (co-design separately).
 
 ## Locked vs open
@@ -69,8 +87,9 @@ Verified 2026 (11 months): Ventas $10,825,736 | Utilidad bruta $4,945,835 | Util
 | OrderFlow = canonical ledger; Zettle & WooCommerce = connected channels (hub-and-spoke, no direct link) | 3. Counter inventory convergence (push replica vs nightly reconcile) — V2 scope |
 | Local analytics DB = `localhost:5432/orders_app_analytics` with RO role `orderflow_analytics_ro`; dump content verified identical; **no prod DB access required** | |
 | OrderFlow DB (`source_system='orderflow'`) is sole pedidos source when DB works; `PedidosClientes.xlsx` (`pedi2_legacy`) fallback-only on DB failure, never mixed; `Amount = unit_price*quantity`; POS stays `paypal_pos_manual` from Excel | |
+| `[2b]` 12 complete months; net sale `qty*unit_price`; bean $/kg from caja `cost` (fallback bag `variant.cost` less bag cost / kg); bag cost from `Insumos` `Bolsa venta café` with immediate-larger size mapping; caja x kg bag=$0; N/D blank, never estimated | |
 
 **Guardrails:** never ask about UAT (closed); local `orderflow` repo is reference-only (live has evolutions); do not commit/push/deploy without explicit OK; no secrets in git/chat; `.env` stays local; owner prefers very concise replies (expand only on request).
 
 ## Suggested first prompt for the next session
-> Read `Opencode_Shared/AGENTS.md` boot order and `OrderFlowAnalytics/HANDOFF.md`. Step 1 (OrderFlow DB replacing `PedidosClientes.xlsx`) is implemented and verified locally. Proceed to step 2: propose (plan first) the coffee-bean sales KPI group on `coffee_beans_sold.parquet` using `source_system` tags (`paypal_pos_manual` vs `orderflow`), separate from total-sales KPIs. Keep total-sales KPI rules unchanged. No commit/push without my OK.
+> Read `Opencode_Shared/AGENTS.md` boot order and `OrderFlowAnalytics/HANDOFF.md`. Step 1 and `[2b]` per-line coffee margin (12 complete months, OrderFlow DB caja bean $/kg + Insumos bag costs) are implemented and verified locally (check `git status` — commit `[2b]` only if owner gives OK). Next on owner request: propose (plan first) the coffee-bean sales KPI group on `coffee_beans_sold.parquet` using `source_system` tags (`paypal_pos_manual` vs `orderflow`), separate from total-sales KPIs. Keep total-sales KPI rules unchanged. No commit/push without my OK.

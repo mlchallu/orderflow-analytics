@@ -7,6 +7,7 @@ Opciones:
   1) Preparar datos POS (incremental, solo registros nuevos)
   1b) Bootstrap/reconstruccion completa desde exportacion historica
   2) Generar reportes basicos
+  2b) Margen cafe 12 meses completos por linea (OrderFlow DB: grano + bolsa)
   3) Pronosticos (placeholder)
   4) Actualizar/abrir pagina KPI de bienvenida
 """
@@ -95,6 +96,28 @@ def action_reports() -> None:
     print(f"Pagina de bienvenida: {html}")
 
 
+def action_coffee_margin_12m() -> None:
+    from analytics.coffee_margin import run_coffee_margin_report
+
+    print("\n[2b] Margen cafe en grano: ultimos 12 meses completos (por linea de pedido)")
+    if not config.orderflow_db_configured():
+        print("ERROR: OrderFlow DB no configurada en .env (se requiere para costos de caja y bolsas Insumos).")
+        return
+    print("Leyendo OrderFlow DB (solo lectura): lineas de cafe, costos caja y bolsas Insumos...")
+    tables, path = run_coffee_margin_report(months=12, save=True)
+    det = tables["DetalleLineas"]
+    res = tables["Resumen"].set_index("Indicador")["Valor"]
+    meses_df = tables["ResumenMensual"]
+    p0 = meses_df.iloc[0]["Mes"]
+    p1 = meses_df.iloc[-2]["Mes"] if len(meses_df) >= 2 else p0
+    print(f"Periodo: {p0} a {p1} (12 meses completos; mes en curso excluido)")
+    print(f"Lineas cafe: {len(det):,} | Kg: {res['Kg de cafe vendidos']:,.2f} | Venta neta total: ${res['Venta neta total (MXN)']:,.2f}")
+    print(f"Con costo completo: {int(res['Lineas con costo completo (SI)']):,} lineas ({res['% de kg con costo']*100:.2f}% de kg, {res['% de venta con costo']*100:.2f}% de venta)")
+    print(f"Margen bruto (sobre lineas con costo): ${res['Margen bruto (MXN)']:,.2f} ({res['Margen bruto % (sobre VentaConCosto)']*100:.2f}%)")
+    print(f"Sin costo de grano (N/D): {int(res['Lineas sin costo de grano (N/D)']):,} lineas, venta ${res['Venta neta sin costo de grano (MXN)']:,.2f}")
+    print(f"Excel generado: {path}")
+
+
 def action_forecast() -> None:
     print("\n[3] Pronosticos")
     print("Aun no implementado en esta primera iteracion.")
@@ -117,6 +140,7 @@ def main() -> None:
         "1": action_prepare_incremental,
         "1B": action_bootstrap,
         "2": action_reports,
+        "2B": action_coffee_margin_12m,
         "3": action_forecast,
         "4": action_welcome,
     }
@@ -126,6 +150,7 @@ def main() -> None:
         print("  [1]  Preparar datos (incremental: solo registros nuevos)")
         print("  [1b] Bootstrap/reconstruccion completa (lee historico completo)")
         print("  [2]  Reportes basicos (utilidad por cafe/mes)")
+        print("  [2b] Margen cafe 12 meses completos por linea (OrderFlow DB: grano + bolsa)")
         print("  [3]  Pronosticos")
         print("  [4]  Actualizar y abrir KPIs (welcome.html)")
         print("  [0]  Salir")
